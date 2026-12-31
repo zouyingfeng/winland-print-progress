@@ -56,6 +56,104 @@ internal static class Program
         Check("已打印 0 页 → 0", Job("A", 1, 0, 0, total: 10, printed: 0).Fraction == 0);
 
         Console.WriteLine();
+        Console.WriteLine("== 界面呈现规则：百分比文字 / 页数行 / 是否滑动进度条 ==");
+        {
+            var printingNoPages = Job("P", 1, 0, PrintJobStates.Printing);
+            Check("打印中、总页数未知 → 滑动 + 打印中 + 页数统计中",
+                PrintJobDisplay.IsIndeterminate(printingNoPages)
+                && PrintJobDisplay.PercentText(printingNoPages) == "打印中"
+                && PrintJobDisplay.PagesText(printingNoPages) == "页数统计中");
+
+            var spoolingUnknown = Job("P", 1, 0, PrintJobStates.Spooling);
+            Check("后台处理、总页数未知 → 滑动 + 准备中",
+                PrintJobDisplay.IsIndeterminate(spoolingUnknown) && PrintJobDisplay.PercentText(spoolingUnknown) == "准备中");
+
+            var printingZero = Job("P", 1, 0, PrintJobStates.Printing, total: 10, printed: 0);
+            Check("打印中、有总页数还没数到页 → 滑动 + 打印中 + 共 10 页",
+                PrintJobDisplay.IsIndeterminate(printingZero)
+                && PrintJobDisplay.PercentText(printingZero) == "打印中"
+                && PrintJobDisplay.PagesText(printingZero) == "共 10 页");
+
+            var printingMid = Job("P", 1, 0, PrintJobStates.Printing, total: 10, printed: 4);
+            Check("打印中、已打印 4/10 → 确定进度 + 40% + 已打印 4 / 10 页",
+                !PrintJobDisplay.IsIndeterminate(printingMid)
+                && PrintJobDisplay.PercentText(printingMid) == "40%"
+                && PrintJobDisplay.PagesText(printingMid) == "已打印 4 / 10 页");
+
+            var spoolingMid = Job("P", 1, 0, PrintJobStates.Spooling, total: 5, printed: 1);
+            Check("后台处理、已有页数 → 确定进度 + 20%",
+                !PrintJobDisplay.IsIndeterminate(spoolingMid) && PrintJobDisplay.PercentText(spoolingMid) == "20%");
+
+            var queuedKnown = Job("P", 1, 1, 0, total: 10, printed: 0);
+            Check("排队中、有总页数 → 不滑动 + 0% + 共 10 页",
+                !PrintJobDisplay.IsIndeterminate(queuedKnown)
+                && PrintJobDisplay.PercentText(queuedKnown) == "0%"
+                && PrintJobDisplay.PagesText(queuedKnown) == "共 10 页");
+
+            var queuedUnknown = Job("P", 1, 1, 0);
+            Check("排队中、总页数未知 → 不滑动 + 排队中",
+                !PrintJobDisplay.IsIndeterminate(queuedUnknown) && PrintJobDisplay.PercentText(queuedUnknown) == "排队中");
+
+            var pausedZero = Job("P", 1, 0, PrintJobStates.Paused, total: 10, printed: 0);
+            Check("已暂停、还没数到页 → 不滑动 + 0%",
+                !PrintJobDisplay.IsIndeterminate(pausedZero) && PrintJobDisplay.PercentText(pausedZero) == "0%");
+
+            var pausedUnknown = Job("P", 1, 0, PrintJobStates.Paused);
+            Check("已暂停、总页数未知 → 不滑动 + 已暂停",
+                !PrintJobDisplay.IsIndeterminate(pausedUnknown) && PrintJobDisplay.PercentText(pausedUnknown) == "已暂停");
+
+            var over = Job("P", 1, 0, PrintJobStates.Printing, total: 5, printed: 9);
+            Check("已打印页数超过总页数 → 100% 且不越界",
+                !PrintJobDisplay.IsIndeterminate(over)
+                && PrintJobDisplay.PercentText(over) == "100%"
+                && PrintJobDisplay.PagesText(over) == "已打印 5 / 5 页");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("== 状态文案 ==");
+        Check("正在打印 / 准备中 / 排队中", PrintJobStates.Describe(PrintJobState.Printing) == "正在打印"
+            && PrintJobStates.Describe(PrintJobState.Spooling) == "正在后台处理"
+            && PrintJobStates.ShortLabel(PrintJobState.Spooling) == "准备中"
+            && PrintJobStates.ShortLabel(PrintJobState.Queued) == "排队中");
+
+        Console.WriteLine();
+        Console.WriteLine("== 缓存策略：队列偶发读失败沿用旧数据，连续失败过多就丢弃 ==");
+        {
+            var monitor = new PrintSpoolerMonitor();
+            var job = Job("P1", 7, 0, PrintJobStates.Printing, total: 5, printed: 2);
+            var okA = true;
+            PrintSnapshot QueryFake(IReadOnlyList<string> printers) => monitor.Query(printers, (name, jobs) =>
+            {
+                if (name == "P1")
+                {
+                    if (!okA) return false;
+                    jobs.Add(job);
+                    return true;
+                }
+                return true; // P2：永远空队列、读成功
+            });
+
+            Check("首次读取成功拿到任务", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 1);
+            okA = false;
+            Check("第 1 次读失败：沿用上次任务", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 1);
+            Check("第 2 次连续失败：仍沿用", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 1);
+            Check("第 3 次连续失败：仍沿用", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 1);
+            Check("第 4 次连续失败：丢弃旧任务（不挂幽灵任务）", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 0);
+
+            okA = true;
+            Check("恢复读取后重新拿到任务", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 1);
+            okA = false;
+            Check("恢复后重新计数：1 次失败仍沿用", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 1);
+            Check("打印机从列表消失：旧任务立即丢弃", QueryFake(new[] { "P2" }).Jobs.Count == 0);
+            Check("消失后再出现且读失败：不恢复旧任务", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 0);
+
+            okA = true;
+            QueryFake(new[] { "P1", "P2" });
+            okA = false;
+            Check("恢复读取后失败计数清零：连续失败重新从 1 计", QueryFake(new[] { "P1", "P2" }).Jobs.Count == 1);
+        }
+
+        Console.WriteLine();
         Console.WriteLine("== 真实调用 winspool.drv ==");
         try
         {

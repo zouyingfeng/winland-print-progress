@@ -20,12 +20,13 @@ public sealed class PrintProgressPlugin : IslandPluginBase
     private const string WaitingSummary = "等待首次读取打印队列…";
     private const string DisabledSummary = "已在设置中关闭，不再监视打印队列。";
 
-    private readonly PrintSpoolerMonitor _monitor = new();
+    private PrintSpoolerMonitor _monitor = new();
     private readonly Dictionary<JobKey, PrintJobInfo> _tracked = new();
 
     private PrintJobView _view = null!;
     private IslandLiveContent _content = null!;
     private CancellationTokenSource? _polling;
+    private Task? _pollTask;
     private bool _stopped;
     private bool _enabled;
     private bool _notify;
@@ -50,6 +51,9 @@ public sealed class PrintProgressPlugin : IslandPluginBase
         _notify = Settings.Get("notify", true);
         _pollMs = Math.Clamp(Settings.Get("poll_ms", DefaultPollMs), MinPollMs, MaxPollMs);
         _statusSummary = _enabled ? WaitingSummary : DisabledSummary;
+        // 重新启用时换一份新缓存，不带上一次运行留下的旧任务
+        _monitor = new PrintSpoolerMonitor();
+        _pollTask = null;
 
         _view = new PrintJobView(Theme);
         _content = new IslandLiveContent
@@ -80,14 +84,14 @@ public sealed class PrintProgressPlugin : IslandPluginBase
         return Task.CompletedTask;
     }
 
-    protected override Task OnShutdownAsync()
+    protected override async Task OnShutdownAsync()
     {
         _stopped = true;
-        StopPolling();
+        // 先等后台轮询线程退出，再让宿主卸载程序集，避免卸载时还有插件代码在跑
+        await StopPollingAsync();
         _tracked.Clear();
         HideIsland();
         Log.Info("打印进度插件已停用");
-        return Task.CompletedTask;
     }
 
     public string DisplayName => Manifest.Name;
@@ -128,7 +132,7 @@ public sealed class PrintProgressPlugin : IslandPluginBase
         }
         else
         {
-            StopPolling();
+            _ = StopPollingAsync();
             _tracked.Clear();
             HideIsland();
             UpdateSummary(DisabledSummary);
@@ -143,58 +147,75 @@ public sealed class PrintProgressPlugin : IslandPluginBase
         var cancellation = new CancellationTokenSource();
         _polling = cancellation;
         var token = cancellation.Token;
-
-        _ = Task.Run(async () =>
-        {
-            while (!token.IsCancellationRequested)
-            {
-                PrintSnapshot snapshot;
-                try
-                {
-                    snapshot = _monitor.Query();
-                }
-                catch (Exception ex)
-                {
-                    Log.Error("读取打印队列时出错（已忽略）", ex);
-                    snapshot = PrintSnapshot.Unavailable;
-                }
-
-                try
-                {
-                    Context.RunOnUI(() =>
-                    {
-                        if (!token.IsCancellationRequested) ApplySnapshot(snapshot);
-                    });
-                }
-                catch (Exception)
-                {
-                    // 宿主已停用 / 卸载插件，轮询线程退出
-                    break;
-                }
-
-                try
-                {
-                    await Task.Delay(Volatile.Read(ref _pollMs), token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-            }
-        }, token);
+        _pollTask = Task.Run(() => PollLoopAsync(token), token);
     }
 
-    private void StopPolling()
+    /// <summary>后台轮询循环：读队列 → 编组到 UI 线程应用 → 等下一次。</summary>
+    private async Task PollLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            PrintSnapshot snapshot;
+            try
+            {
+                snapshot = _monitor.Query();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("读取打印队列时出错（已忽略）", ex);
+                snapshot = PrintSnapshot.Unavailable;
+            }
+
+            try
+            {
+                Context.RunOnUI(() =>
+                {
+                    if (!token.IsCancellationRequested) ApplySnapshot(snapshot);
+                });
+            }
+            catch (Exception)
+            {
+                // 宿主已停用 / 卸载插件，轮询线程退出
+                break;
+            }
+
+            try
+            {
+                await Task.Delay(Volatile.Read(ref _pollMs), token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 取消轮询并等后台循环退出（最多等 1 秒，正常在几十毫秒内结束）。
+    /// 宿主卸载程序集前调用，避免还有插件代码在后台线程里跑。
+    /// </summary>
+    private async Task StopPollingAsync()
     {
         var cancellation = _polling;
+        var task = _pollTask;
         _polling = null;
-        if (cancellation == null) return;
-        try { cancellation.Cancel(); } catch { }
-        cancellation.Dispose();
+        _pollTask = null;
+
+        if (cancellation != null)
+        {
+            try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        if (task != null)
+        {
+            await Task.WhenAny(task, Task.Delay(1000)).ConfigureAwait(true);
+        }
+
+        cancellation?.Dispose();
     }
 
     /// <summary>把一次队列快照应用到界面（UI 线程）。</summary>
@@ -322,7 +343,7 @@ public sealed class PrintProgressPlugin : IslandPluginBase
         var pages = job.TotalPages > 0
             ? $"{Math.Min(job.PagesPrinted, job.TotalPages)}/{job.TotalPages} 页"
             : "页数未知";
-        var queue = jobCount > 1 ? $"，队列共 {jobCount} 个任务" : string.Empty;
+        var queue = jobCount > 1 ? $"，另有 {jobCount - 1} 个任务" : string.Empty;
         return $"当前任务：{Shorten(job.Document, 22)}（{Shorten(job.PrinterName, 20)}，{PrintJobStates.Describe(job.State)}，{pages}{queue}）";
     }
 

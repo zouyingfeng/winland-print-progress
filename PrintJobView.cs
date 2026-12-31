@@ -26,6 +26,10 @@ public sealed class PrintJobView : UserControl, IMorphView
     /// <summary>展开态详情区的高度：行一(打印机/页数) + 进度条 + 行三(状态/队列) + 间距 + 上内边距。</summary>
     private const double DetailHeight = 62;
 
+    // 页数还没出来时进度条上来回滑动的一小段（相对整条宽度的比例 / 每帧前进量）
+    private const double MarqueeSegment = 0.30;
+    private const double MarqueeStep = 0.03;
+
     private readonly IIslandTheme _theme;
 
     // 共享画刷：多处引用同一支，主题切换时只改 Color，一次全变
@@ -41,11 +45,15 @@ public sealed class PrintJobView : UserControl, IMorphView
     private readonly StackPanel _detail;
     private readonly TextBlock _printer;
     private readonly TextBlock _pages;
+    private readonly ColumnDefinition _leadColumn;
     private readonly ColumnDefinition _fillColumn;
-    private readonly ColumnDefinition _restColumn;
+    private readonly ColumnDefinition _trailColumn;
     private readonly TextBlock _state;
     private readonly TextBlock _queue;
     private readonly MorphProgress _morph;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _marqueeTimer;
+    private double _marqueePhase;
+    private bool _marqueeRunning;
 
     public PrintJobView(IIslandTheme theme)
     {
@@ -121,17 +129,21 @@ public sealed class PrintJobView : UserControl, IMorphView
         Grid.SetColumn(_pages, 1);
         infoRow.Children.Add(_pages);
 
-        // 自绘细进度条：轨道铺满，填充占第一列（星号比例 = 进度），避免进度条控件自带的模板动画
+        // 自绘细进度条：轨道铺满，中间一列是填充（星号比例 = 进度），
+        // 页数未知时左右两列留白 + 填充列来回滑动，做成"不确定进度"效果。
+        // 不用 ProgressBar 控件，避免它自带的模板动画在插件程序集里的兼容问题。
+        _leadColumn = new ColumnDefinition { Width = new GridLength(0, GridUnitType.Star) };
         _fillColumn = new ColumnDefinition { Width = new GridLength(0, GridUnitType.Star) };
-        _restColumn = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
+        _trailColumn = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
         var bar = new Grid { Height = 5, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Center };
+        bar.ColumnDefinitions.Add(_leadColumn);
         bar.ColumnDefinitions.Add(_fillColumn);
-        bar.ColumnDefinitions.Add(_restColumn);
+        bar.ColumnDefinitions.Add(_trailColumn);
         var track = new Border { Background = _track, CornerRadius = new CornerRadius(2.5) };
-        Grid.SetColumnSpan(track, 2);
+        Grid.SetColumnSpan(track, 3);
         bar.Children.Add(track);
         var fill = new Border { Background = _accent, CornerRadius = new CornerRadius(2.5) };
-        Grid.SetColumn(fill, 0);
+        Grid.SetColumn(fill, 1);
         bar.Children.Add(fill);
 
         _state = new TextBlock
@@ -180,7 +192,11 @@ public sealed class PrintJobView : UserControl, IMorphView
         };
 
         _morph = new MorphProgress(ApplyMorph);
-        Unloaded += (_, _) => _morph.Stop();
+        Unloaded += (_, _) =>
+        {
+            _morph.Stop();
+            StopMarquee();
+        };
     }
 
     public UIElement View => this;
@@ -189,12 +205,13 @@ public sealed class PrintJobView : UserControl, IMorphView
     public void Apply(PrintJobInfo job, int queueCount)
     {
         _document.Text = job.Document;
-        _percent.Text = PercentLabel(job);
         _printer.Text = job.PrinterName;
-        _pages.Text = job.TotalPages > 0
-            ? $"已打印 {Math.Min(job.PagesPrinted, job.TotalPages)} / {job.TotalPages} 页"
-            : "页数统计中";
-        SetFill(job.Fraction ?? 0);
+        _pages.Text = PrintJobDisplay.PagesText(job);
+
+        // 任务在动、但还拿不到页数 → 滑动进度条 + 三字状态标签；其它情况都是确定进度
+        _percent.Text = PrintJobDisplay.PercentText(job);
+        if (PrintJobDisplay.IsIndeterminate(job)) StartMarquee();
+        else SetFill(job.Fraction ?? 0);
 
         var state = PrintJobStates.Describe(job.State);
         // 有些驱动只在 pStatus 文本里写原因，状态位却是空的：补在后面
@@ -202,13 +219,14 @@ public sealed class PrintJobView : UserControl, IMorphView
             state = $"{state} · {Truncate(job.StatusText, 26)}";
         _state.Text = state;
 
-        _queue.Text = queueCount > 1 ? $"队列共 {queueCount} 个任务" : string.Empty;
+        _queue.Text = queueCount > 1 ? $"另有 {queueCount - 1} 个任务" : string.Empty;
     }
 
     /// <summary>任务结束、内容从岛上收起后复位，下次出现时从紧凑态开始。</summary>
     public void Reset()
     {
         _morph.Snap(0);
+        StopMarquee();
         _document.Text = "打印任务";
         _percent.Text = string.Empty;
         _printer.Text = string.Empty;
@@ -238,20 +256,68 @@ public sealed class PrintJobView : UserControl, IMorphView
         _percent.FontSize = CompactPercentSize + (ExpandedPercentSize - CompactPercentSize) * p;
     }
 
+    /// <summary>确定进度的填充：从头开始铺到 fraction（会顺带停掉滑动动画）。</summary>
     private void SetFill(double fraction)
     {
+        StopMarquee();
         var value = Math.Clamp(fraction, 0, 1);
-        _fillColumn.Width = new GridLength(value, GridUnitType.Star);
-        _restColumn.Width = new GridLength(1 - value, GridUnitType.Star);
+        SetBar(0, value, 1 - value);
     }
 
-    private static string PercentLabel(PrintJobInfo job)
+    private void SetBar(double lead, double fill, double trail)
     {
-        if (job.TotalPages > 0)
-            return $"{Math.Clamp((double)job.PagesPrinted / job.TotalPages * 100, 0, 100):0}%";
+        _leadColumn.Width = new GridLength(Math.Max(0, lead), GridUnitType.Star);
+        _fillColumn.Width = new GridLength(Math.Max(0, fill), GridUnitType.Star);
+        _trailColumn.Width = new GridLength(Math.Max(0, trail), GridUnitType.Star);
+    }
 
-        // 驱动没给出总页数：退化成三字状态标签，比只显示「…」有用
-        return PrintJobStates.ShortLabel(job.State);
+    /// <summary>页数还没出来时让一小段填充在轨道上来回滑动，表示「任务在动，只是还数不出百分比」。</summary>
+    private void StartMarquee()
+    {
+        if (_marqueeRunning) return;
+
+        if (_marqueeTimer is null)
+        {
+            var queue = DispatcherQueue ?? Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            if (queue is null)
+            {
+                SetFill(0); // 拿不到 UI 队列就退化成静态空进度条，不影响其它信息
+                return;
+            }
+
+            _marqueeTimer = queue.CreateTimer();
+            _marqueeTimer.Interval = TimeSpan.FromMilliseconds(33);
+            _marqueeTimer.IsRepeating = true;
+            _marqueeTimer.Tick += (_, _) => AdvanceMarquee();
+        }
+
+        _marqueeRunning = true;
+        _marqueePhase = 0;
+        ApplyMarquee();
+        _marqueeTimer.Start();
+    }
+
+    private void StopMarquee()
+    {
+        if (!_marqueeRunning) return;
+        _marqueeRunning = false;
+        _marqueeTimer?.Stop();
+    }
+
+    private void AdvanceMarquee()
+    {
+        if (!_marqueeRunning) return; // 已切回确定进度 / 已停止：迟到的 tick 不再改进度条
+        _marqueePhase += MarqueeStep;
+        if (_marqueePhase >= 1) _marqueePhase -= 1;
+        ApplyMarquee();
+    }
+
+    private void ApplyMarquee()
+    {
+        // 0→1 往返：先从左滑到右，再滑回来，和系统的不确定进度条一样来回跑
+        var t = _marqueePhase < 0.5 ? _marqueePhase * 2 : (1 - _marqueePhase) * 2;
+        var lead = t * (1 - MarqueeSegment);
+        SetBar(lead, MarqueeSegment, 1 - lead - MarqueeSegment);
     }
 
     private static string Truncate(string text, int max) => text.Length <= max ? text : text[..(max - 1)] + "…";

@@ -100,6 +100,35 @@ public sealed record PrintJobInfo(
         : null;
 }
 
+/// <summary>任务在界面上的文字 / 进度呈现规则（纯函数，方便测试）。</summary>
+public static class PrintJobDisplay
+{
+    /// <summary>
+    /// 任务在动（正在打印 / 后台处理中）但还数不出百分比时，进度条用"不确定进度"的滑动动画；
+    /// 排队 / 暂停 / 出错等不动的情况、以及已经有页数的情况，都用确定进度条。
+    /// </summary>
+    public static bool IsIndeterminate(PrintJobInfo job)
+        => (job.State is PrintJobState.Printing or PrintJobState.Spooling)
+           && (job.TotalPages == 0 || job.PagesPrinted == 0);
+
+    /// <summary>小岛右侧文字：能算出百分比就显示百分比，否则显示三字状态标签（打印中 / 准备中 / 排队中…）。</summary>
+    public static string PercentText(PrintJobInfo job)
+    {
+        if (job.TotalPages == 0 || (job.PagesPrinted == 0 && IsIndeterminate(job)))
+            return PrintJobStates.ShortLabel(job.State);
+        return $"{Math.Clamp((double)job.PagesPrinted / job.TotalPages * 100, 0, 100):0}%";
+    }
+
+    /// <summary>展开态的页数行：未知 → 页数统计中；一页没数 → 共 N 页；数了 → 已打印 x / y 页。</summary>
+    public static string PagesText(PrintJobInfo job)
+    {
+        if (job.TotalPages == 0) return "页数统计中";
+        return job.PagesPrinted == 0
+            ? $"共 {job.TotalPages} 页"
+            : $"已打印 {Math.Min(job.PagesPrinted, job.TotalPages)} / {job.TotalPages} 页";
+    }
+}
+
 /// <summary>某一时刻所有打印队列的只读快照。</summary>
 public sealed record PrintSnapshot(IReadOnlyList<PrintJobInfo> Jobs, int PrinterCount, bool Available)
 {
@@ -152,15 +181,27 @@ public sealed class PrintSpoolerMonitor
     private const uint MaxJobsPerQueue = 256;
     private const int MaxTextLength = 120;
 
+    /// <summary>某个队列连续读失败超过这个次数后，就不再沿用旧数据（避免界面一直挂着早就结束的"幽灵任务"）。</summary>
+    private const int MaxStaleReads = 3;
+
     // 上一次读取成功的每个队列的任务：某个队列偶发读取失败时沿用，
     // 避免任务从快照里「消失」而被误判成打印完成。
     private readonly Dictionary<string, List<PrintJobInfo>> _lastGood = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _consecutiveFailures = new(StringComparer.OrdinalIgnoreCase);
 
     public PrintSnapshot Query()
     {
         var printers = EnumeratePrinters(out var available);
         if (!available) return PrintSnapshot.Unavailable;
+        return Query(printers, TryCollectJobs);
+    }
 
+    /// <summary>
+    /// 按给定的打印机列表和读取器收集一次快照（读取器返回 false 表示这个队列这次没读成功）。
+    /// 单独拆出来是为了让测试可以用假读取器验证缓存 / 过期策略。
+    /// </summary>
+    internal PrintSnapshot Query(IReadOnlyList<string> printers, Func<string, List<PrintJobInfo>, bool> collect)
+    {
         var all = new List<PrintJobInfo>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -168,14 +209,21 @@ public sealed class PrintSpoolerMonitor
         {
             seen.Add(printer);
             var jobs = new List<PrintJobInfo>();
-            if (TryCollectJobs(printer, jobs))
+            if (collect(printer, jobs))
             {
+                _consecutiveFailures.Remove(printer);
                 if (jobs.Count == 0) _lastGood.Remove(printer);
                 else _lastGood[printer] = jobs;
             }
-            else if (_lastGood.TryGetValue(printer, out var cached))
+            else
             {
-                jobs = cached;
+                var failures = _consecutiveFailures.TryGetValue(printer, out var count) ? count + 1 : 1;
+                _consecutiveFailures[printer] = failures;
+
+                if (failures <= MaxStaleReads && _lastGood.TryGetValue(printer, out var cached))
+                    jobs = cached;
+                else
+                    _lastGood.Remove(printer);
             }
             all.AddRange(jobs);
         }
@@ -183,6 +231,8 @@ public sealed class PrintSpoolerMonitor
         // 已经从系统里删掉的打印机不再保留旧数据
         foreach (var name in _lastGood.Keys.Where(k => !seen.Contains(k)).ToList())
             _lastGood.Remove(name);
+        foreach (var name in _consecutiveFailures.Keys.Where(k => !seen.Contains(k)).ToList())
+            _consecutiveFailures.Remove(name);
 
         return new PrintSnapshot(all, printers.Count, true);
     }
