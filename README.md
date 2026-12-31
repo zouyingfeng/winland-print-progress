@@ -1,5 +1,7 @@
 # 打印进度（WinIsland 插件）
 
+![打印进度 logo](logo.png)
+
 仓库：<https://github.com/zouyingfeng/winland-print-progress>　当前版本 1.1.0
 
 有文档在打印时，灵动岛上会自动出现一条打印进度；打完自动收起，平时不占位置。
@@ -15,6 +17,7 @@
 | --- | --- |
 | `plugin.json` | 插件清单（id = `print-progress`，入口 `PrintProgress.dll`，要求宿主 ≥ 2.4.0） |
 | `LICENSE` | MIT 许可证 |
+| `logo.png` | 插件图标（240×240 透明 PNG，已随插件提交到插件市场） |
 | `PrintProgress.csproj` | 工程文件；`dotnet build` 即可编译 |
 | `global.json` | 钉住 .NET 10 SDK（和宿主用同一代，避免"本地能跑、装到宿主就报错"） |
 | `PrintProgressPlugin.cs` | 插件入口：定时读打印队列 → 更新岛内容 / 结束提示 |
